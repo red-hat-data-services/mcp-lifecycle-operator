@@ -13,6 +13,11 @@ GIT_IMAGE_TAG = v$(shell date +%Y%m%d)-$(shell git describe --always --dirty)
 # Image URL to use all building/pushing image targets
 IMG ?= $(IMAGE_TAG_BASE):$(IMAGE_TAG)
 
+# Code-mode data-plane image (runner). It is built from the same module as the
+# manager but shipped as a separate image, so executions never run through the
+# operator.
+RUNNER_IMG ?= $(IMAGE_TAG_BASE)-runner:$(IMAGE_TAG)
+
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
 GOBIN=$(shell go env GOPATH)/bin
@@ -137,6 +142,8 @@ cover-clean: ## Remove cover.out and out/coverage.{txt,html} from test-cover.
 	rm -f $(COVER_PROFILE) $(COVER_PROFILE_E2ECOVERAGE) $(COVER_OUTPUT_DIR)/coverage.txt $(COVER_OUTPUT_DIR)/coverage.html
 
 KIND_CLUSTER ?= mcp-lifecycle-operator-test-e2e
+UPGRADE_KIND_CLUSTER ?= mcp-lifecycle-operator-upgrade
+UPGRADE_KUBECONFIG ?= $(LOCALBIN)/upgrade.kubeconfig
 CERT_MANAGER_VERSION ?= v1.17.2
 ENVOY_GATEWAY_VERSION ?= v1.9.0
 ISTIO_VERSION ?= 1.31.0
@@ -238,11 +245,28 @@ stop-cloud-provider-kind: ## Stop cloud-provider-kind if running.
 
 .PHONY: test-e2e
 test-e2e: ## Run the e2e tests (requires operator already deployed, see deploy-test-e2e).
-	go test -tags=e2e ./test/e2e/ -v -count=1 -timeout 1h
+	go test -tags=e2e ./test/e2e/ -count=1 -timeout 1h
+
+.PHONY: setup-test-upgrade
+setup-test-upgrade test-upgrade: export KIND_EXPERIMENTAL_PROVIDER := $(or $(KIND_EXPERIMENTAL_PROVIDER),$(if $(filter environment% command%,$(origin CONTAINER_TOOL)),$(filter docker podman nerdctl,$(CONTAINER_TOOL))))
+setup-test-upgrade: ## Create a fresh dedicated Kind cluster with an isolated kubeconfig for upgrade tests.
+	@command -v $(KIND) >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
+	@clusters="$$($(KIND) get clusters)"; \
+	if printf '%s\n' "$$clusters" | grep -Fxq '$(UPGRADE_KIND_CLUSTER)'; then \
+		echo "Upgrade tests require a fresh cluster. Remove '$(UPGRADE_KIND_CLUSTER)' or choose another UPGRADE_KIND_CLUSTER."; \
+		exit 1; \
+	fi
+	@mkdir -p "$(dir $(abspath $(UPGRADE_KUBECONFIG)))"
+	$(KIND) create cluster --name $(UPGRADE_KIND_CLUSTER) --kubeconfig "$(abspath $(UPGRADE_KUBECONFIG))"
+
+.PHONY: test-upgrade
+test-upgrade: setup-test-upgrade ## Run the opt-in disruptive upgrade suite against a fresh dedicated Kind cluster.
+	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" $(MAKE) deploy-certmanager KUBECTL='$(KUBECTL) --context=kind-$(UPGRADE_KIND_CLUSTER)'
+	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" KIND_CLUSTER=$(UPGRADE_KIND_CLUSTER) go test -tags=e2e ./test/e2e/upgrade/ -count=1 -parallel=8 -timeout 1h -profile=upgrade
 
 .PHONY: test-e2e-networkpolicy
 test-e2e-networkpolicy: ## Run only the NetworkPolicy e2e tests (honors E2E_NETWORK_POLICY_POSTURE; requires a matching deploy).
-	go test -tags=e2e ./test/e2e/ -run 'TestNetworkPolicy' -v -count=1 -timeout 1h
+	go test -tags=e2e ./test/e2e/ -run 'TestNetworkPolicy' -count=1 -timeout 1h
 
 .PHONY: deploy-test-e2e-restricted
 deploy-test-e2e-restricted: ## Deploy the operator with the restricted NetworkPolicy posture for e2e.
@@ -289,7 +313,7 @@ deploy-test-e2e-gateway: deploy-test-e2e deploy-cloud-provider-kind ## Deploy op
 
 .PHONY: test-e2e-gateway
 test-e2e-gateway: ## Run gateway e2e tests for a specific provider (set GATEWAY_PROVIDER=httproute|kuadrant).
-	go test -tags=e2e ./test/e2e/gateway/$(GATEWAY_PROVIDER)/... -v -count=1 -timeout 1h -profile gateway-$(GATEWAY_PROVIDER)
+	go test -tags=e2e ./test/e2e/gateway/$(GATEWAY_PROVIDER)/... -count=1 -timeout 1h -profile gateway-$(GATEWAY_PROVIDER)
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: stop-cloud-provider-kind ## Tear down the Kind cluster used for e2e tests
@@ -334,6 +358,10 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager ./cmd/
 
+.PHONY: build-runner
+build-runner: ## Build the Code Mode runner binary.
+	go build -o bin/runner ./runner
+
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd/
@@ -353,6 +381,14 @@ docker-build-debug: ## Build docker image with Delve for remote debugging.
 docker-build-cover: ## Build a coverage-instrumented manager image for E2E code coverage (see #177).
 	$(CONTAINER_TOOL) build --target coverage -t $(COVERAGE_IMG) .
 
+.PHONY: docker-build-runner
+docker-build-runner: ## Build the code-mode runner image that OpenShell starts for each execution.
+	$(CONTAINER_TOOL) build --target runner -t $(RUNNER_IMG) .
+
+.PHONY: docker-push-runner
+docker-push-runner: ## Push the Code Mode runner image.
+	$(CONTAINER_TOOL) push $(RUNNER_IMG)
+
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
 	$(CONTAINER_TOOL) push ${IMG}
@@ -370,6 +406,17 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 	$(CONTAINER_TOOL) buildx use mcp-lifecycle-operator-builder
 	$(CONTAINER_TOOL) buildx build --push --target production --platform=$(PLATFORMS) --tag ${IMG} $(foreach tag,$(EXTRA_TAGS),-t $(IMAGE_TAG_BASE):$(tag)) .
 	- $(CONTAINER_TOOL) buildx rm mcp-lifecycle-operator-builder
+
+.PHONY: docker-buildx-runner
+docker-buildx-runner: ## Build and push the Code Mode runner image for multiple platforms.
+ifeq ($(notdir $(CONTAINER_TOOL)),podman)
+	$(CONTAINER_TOOL) build --target runner --platform=$(PLATFORMS) --manifest $(RUNNER_IMG) .
+	$(CONTAINER_TOOL) manifest push --all $(RUNNER_IMG) docker://$(RUNNER_IMG)
+else
+	@builder=$$($(CONTAINER_TOOL) buildx create) && \
+		trap '$(CONTAINER_TOOL) buildx rm "$$builder" >/dev/null' EXIT && \
+		$(CONTAINER_TOOL) buildx build --builder "$$builder" --push --target runner --platform=$(PLATFORMS) --tag $(RUNNER_IMG) .
+endif
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
